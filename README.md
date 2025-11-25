@@ -191,6 +191,641 @@ PASS
 ok      github.com/AfterShip/clickhouse-sql-parser/parser       66.547s
 ```
 
+## Architecture Overview
+
+### Components
+
+**Lexer** (`parser/lexer.go`)
+- Tokenizes ClickHouse SQL into a stream of tokens
+- Handles keywords, identifiers, operators, literals (strings, numbers), and comments
+- Supports various quote types: backticks, double quotes, single quotes
+- Maintains position tracking for error reporting
+
+**Parser** (`parser/parser_*.go`)
+- Modular parser split by SQL statement type:
+  - `parser_query.go` - SELECT statements
+  - `parser_table.go` - CREATE TABLE and table operations
+  - `parser_alter.go` - ALTER statements
+  - `parser_drop.go` - DROP statements
+  - `parser_view.go` - View operations
+  - `parser_column.go` - Column definitions
+  - `parser_common.go` - Core parsing utilities
+- Entry point: `ParseStmts()` - parses multiple SQL statements
+
+**AST** (`parser/ast.go`)
+- Defines all AST node types implementing the `Expr` interface
+- Each node provides: `Pos()`, `End()`, `String()`, `Accept(visitor)`
+- Supports round-tripping: parse SQL → modify AST → regenerate SQL
+
+**AST Traversal**
+- **Walk Pattern** (`parser/walk.go`) - Recommended for most use cases
+  - `Walk(node, fn)` - Depth-first traversal
+  - `WalkWithBreak(node, fn)` - Traversal with early termination
+  - `Find(root, predicate)` - Find first matching node
+  - `FindAll(root, predicate)` - Find all matching nodes
+  - `Transform(root, fn)` - Apply transformations
+- **Visitor Pattern** (`parser/ast_visitor.go`) - For complex traversals
+
+### Key Interfaces
+
+```go
+// All AST nodes implement Expr
+type Expr interface {
+    Pos() Pos           // Start position
+    End() Pos           // End position
+    String() string     // Regenerate SQL
+    Accept(visitor ASTVisitor) error
+}
+
+// Data Definition Language statements
+type DDL interface {
+    Expr
+    Type() string
+}
+```
+
+## AST Traversal Guide
+
+### Overview
+
+The parser provides two patterns for traversing and analyzing the Abstract Syntax Tree (AST):
+
+1. **Walk Pattern** (Recommended) - Simple, efficient depth-first traversal
+2. **Visitor Pattern** - More complex but provides Enter/Leave semantics for tracking depth
+
+### Walk Pattern (Recommended)
+
+The Walk pattern is the simplest and most common approach. Use it for most traversal tasks.
+
+#### Basic Walk - Visit Every Node
+
+```go
+sql := "SELECT id, name FROM users WHERE age > 18"
+parser := clickhouse.NewParser(sql)
+stmts, _ := parser.ParseStmts()
+
+// Walk all nodes in depth-first order
+nodeCount := 0
+clickhouse.Walk(stmts[0], func(node clickhouse.Expr) bool {
+    nodeCount++
+    fmt.Printf("%d. %T\n", nodeCount, node)
+    return true // return false to skip subtree
+})
+```
+
+#### Find Pattern - Get First Match
+
+```go
+sql := "SELECT COUNT(id), SUM(amount) FROM orders"
+parser := clickhouse.NewParser(sql)
+stmts, _ := parser.ParseStmts()
+
+// Find first function call
+firstFunc, found := clickhouse.Find(stmts[0], func(node clickhouse.Expr) bool {
+    _, ok := node.(*clickhouse.FunctionExpr)
+    return ok
+})
+
+if found {
+    fn := firstFunc.(*clickhouse.FunctionExpr)
+    fmt.Println("First function:", fn.Name.String())
+}
+```
+
+#### FindAll Pattern - Get All Matches
+
+```go
+sql := "SELECT COUNT(id), MAX(salary), AVG(bonus) FROM employees"
+parser := clickhouse.NewParser(sql)
+stmts, _ := parser.ParseStmts()
+
+// Find all function calls
+functions := clickhouse.FindAll(stmts[0], func(node clickhouse.Expr) bool {
+    _, ok := node.(*clickhouse.FunctionExpr)
+    return ok
+})
+
+fmt.Printf("Found %d functions\n", len(functions))
+for _, fn := range functions {
+    f := fn.(*clickhouse.FunctionExpr)
+    fmt.Println("-", f.Name.String())
+}
+```
+
+#### Early Termination with WalkWithBreak
+
+```go
+sql := "SELECT a, b, c, d, e FROM table1"
+parser := clickhouse.NewParser(sql)
+stmts, _ := parser.ParseStmts()
+
+// Stop walk after finding first identifier
+found := clickhouse.WalkWithBreak(stmts[0], func(node clickhouse.Expr) bool {
+    if _, ok := node.(*clickhouse.Ident); ok {
+        fmt.Println("Found identifier, stopping walk")
+        return false // Stop traversal
+    }
+    return true
+})
+
+if !found {
+    fmt.Println("Walk was terminated early")
+}
+```
+
+### Practical Walk Examples
+
+#### Extract All Table Names
+
+```go
+sql := `
+    SELECT u.id, o.amount
+    FROM users u
+    JOIN orders o ON u.id = o.user_id
+    JOIN products p ON o.product_id = p.id
+`
+parser := clickhouse.NewParser(sql)
+stmts, _ := parser.ParseStmts()
+
+var tables []string
+clickhouse.Walk(stmts[0], func(node clickhouse.Expr) bool {
+    if ti, ok := node.(*clickhouse.TableIdentifier); ok {
+        tableName := ti.Table.String()
+        tables = append(tables, tableName)
+    }
+    return true
+})
+
+fmt.Println("Tables:", tables) // Output: [users orders products]
+```
+
+#### Extract All Column References
+
+```go
+sql := "SELECT id, name, email FROM users WHERE status = 'active'"
+parser := clickhouse.NewParser(sql)
+stmts, _ := parser.ParseStmts()
+
+var columns []string
+clickhouse.Walk(stmts[0], func(node clickhouse.Expr) bool {
+    if ident, ok := node.(*clickhouse.Ident); ok {
+        columns = append(columns, ident.Name)
+    }
+    return true
+})
+
+// Deduplicate
+fmt.Println("Columns mentioned:", columns)
+```
+
+#### Find All Binary Operations (AND, OR, =, >, <, etc.)
+
+```go
+sql := "SELECT * FROM users WHERE age > 18 AND status = 'active' OR role = 'admin'"
+parser := clickhouse.NewParser(sql)
+stmts, _ := parser.ParseStmts()
+
+var operations []string
+clickhouse.Walk(stmts[0], func(node clickhouse.Expr) bool {
+    if binOp, ok := node.(*clickhouse.BinaryOperation); ok {
+        operations = append(operations, binOp.Operator.String())
+    }
+    return true
+})
+
+fmt.Println("Operations:", operations) // [> = AND = OR]
+```
+
+#### Find All WHERE Conditions
+
+```go
+sql := "SELECT * FROM orders WHERE status IN ('pending', 'shipped') AND amount > 100"
+parser := clickhouse.NewParser(sql)
+stmts, _ := parser.ParseStmts()
+
+// Find WHERE clause
+where, found := clickhouse.Find(stmts[0], func(node clickhouse.Expr) bool {
+    _, ok := node.(*clickhouse.WhereClause)
+    return ok
+})
+
+if found {
+    w := where.(*clickhouse.WhereClause)
+    fmt.Println("WHERE condition:", w.Expr.String())
+
+    // Walk through conditions
+    condCount := 0
+    clickhouse.Walk(w.Expr, func(node clickhouse.Expr) bool {
+        if _, ok := node.(*clickhouse.BinaryOperation); ok {
+            condCount++
+        }
+        return true
+    })
+    fmt.Printf("Found %d conditions\n", condCount)
+}
+```
+
+#### Find All Aggregate Functions
+
+```go
+sql := "SELECT COUNT(*), SUM(amount), AVG(price), MAX(id) FROM orders GROUP BY category"
+parser := clickhouse.NewParser(sql)
+stmts, _ := parser.ParseStmts()
+
+aggregates := clickhouse.FindAll(stmts[0], func(node clickhouse.Expr) bool {
+    if fn, ok := node.(*clickhouse.FunctionExpr); ok {
+        fnName := strings.ToUpper(fn.Name.String())
+        // Check if it's an aggregate function
+        return fnName == "COUNT" || fnName == "SUM" || fnName == "AVG" ||
+               fnName == "MAX" || fnName == "MIN"
+    }
+    return false
+})
+
+fmt.Printf("Found %d aggregate functions\n", len(aggregates))
+for _, agg := range aggregates {
+    fn := agg.(*clickhouse.FunctionExpr)
+    fmt.Println("-", fn.Name.String())
+}
+```
+
+#### Collect All JOIN Types
+
+```go
+sql := `
+    SELECT * FROM t1
+    INNER JOIN t2 ON t1.id = t2.id
+    LEFT JOIN t3 ON t1.id = t3.id
+    CROSS JOIN t4
+`
+parser := clickhouse.NewParser(sql)
+stmts, _ := parser.ParseStmts()
+
+clickhouse.Walk(stmts[0], func(node clickhouse.Expr) bool {
+    if join, ok := node.(*clickhouse.JoinExpr); ok {
+        fmt.Printf("JOIN type: %s\n", join.JoinKind)
+    }
+    return true
+})
+```
+
+#### Type Filtering with Single Walk
+
+```go
+sql := "SELECT id, name, COUNT(orders) FROM users GROUP BY id HAVING COUNT(orders) > 5"
+parser := clickhouse.NewParser(sql)
+stmts, _ := parser.ParseStmts()
+
+var (
+    functions []*clickhouse.FunctionExpr
+    identifiers []*clickhouse.Ident
+    tables []*clickhouse.TableIdentifier
+)
+
+clickhouse.Walk(stmts[0], func(node clickhouse.Expr) bool {
+    switch n := node.(type) {
+    case *clickhouse.FunctionExpr:
+        functions = append(functions, n)
+    case *clickhouse.Ident:
+        identifiers = append(identifiers, n)
+    case *clickhouse.TableIdentifier:
+        tables = append(tables, n)
+    }
+    return true
+})
+
+fmt.Printf("Functions: %d, Identifiers: %d, Tables: %d\n",
+    len(functions), len(identifiers), len(tables))
+```
+
+### Modifying the AST During Walk
+
+You can modify AST nodes while walking. The changes are reflected when you call `String()`:
+
+```go
+sql := "SELECT id, name FROM users WHERE status = 'inactive'"
+parser := clickhouse.NewParser(sql)
+stmts, _ := parser.ParseStmts()
+
+// Replace all string literals
+clickhouse.Walk(stmts[0], func(node clickhouse.Expr) bool {
+    if str, ok := node.(*clickhouse.StringLiteral); ok {
+        str.Literal = "REDACTED"
+    }
+    return true
+})
+
+// The string representation now has REDACTED values
+fmt.Println(stmts[0].String())
+```
+
+```go
+sql := "SELECT col1, col2, col3 FROM table1"
+parser := clickhouse.NewParser(sql)
+stmts, _ := parser.ParseStmts()
+
+// Rename all identifiers
+clickhouse.Walk(stmts[0], func(node clickhouse.Expr) bool {
+    if ident, ok := node.(*clickhouse.Ident); ok {
+        ident.Name = "renamed_" + ident.Name
+    }
+    return true
+})
+
+fmt.Println(stmts[0].String())
+```
+
+### Visitor Pattern (Advanced)
+
+For complex traversals where you need to track Enter/Leave events and maintain state:
+
+```go
+type MyVisitor struct {
+    depth int
+    results []string
+}
+
+func (v *MyVisitor) Enter(node parser.Expr) {
+    v.depth++
+    v.results = append(v.results, fmt.Sprintf("%s%T", strings.Repeat("  ", v.depth), node))
+}
+
+func (v *MyVisitor) Leave(node parser.Expr) {
+    v.depth--
+}
+
+// ... implement all Visit* methods for node types you care about ...
+func (v *MyVisitor) VisitSelectQuery(expr *parser.SelectQuery) error {
+    fmt.Printf("Visiting SelectQuery at depth %d\n", v.depth)
+    return nil
+}
+```
+
+Then use it:
+```go
+visitor := &MyVisitor{}
+stmts[0].Accept(visitor)
+```
+
+The Visitor pattern is useful when:
+- You need to track nesting depth
+- You need Enter/Leave semantics
+- You're implementing a complex analyzer or transformer
+- You need to maintain state across the traversal
+
+### Walk vs Visitor Comparison
+
+| Aspect | Walk | Visitor |
+|--------|------|---------|
+| **Complexity** | Simple, functional | Complex, OOP |
+| **Learning Curve** | Easy | Steep |
+| **State Tracking** | Via closure variables | Via visitor instance fields |
+| **Depth Tracking** | Manual (use closure) | Automatic (increment in Enter/Leave) |
+| **Performance** | Slightly faster | Slightly slower |
+| **Recommended** | 90% of use cases | Complex analyzers |
+
+### Common Node Types for Walk
+
+Here are the most commonly used node types:
+
+- `*SelectQuery` - SELECT statement
+- `*FunctionExpr` - Function calls like COUNT(), SUM()
+- `*TableIdentifier` - Table references
+- `*Ident` - Identifiers (columns, aliases)
+- `*BinaryOperation` - Binary operations (AND, OR, =, >, <)
+- `*WhereClause` - WHERE clause
+- `*GroupByClause` - GROUP BY clause
+- `*OrderByClause` - ORDER BY clause
+- `*JoinExpr` - JOIN operations
+- `*StringLiteral` - String constants
+- `*NumberLiteral` - Numeric constants
+- `*CaseExpr` - CASE expressions
+- `*CastExpr` - Type casting
+
+## Common Usage Examples
+
+### Parse SQL and Get AST
+
+```go
+package main
+
+import (
+    "encoding/json"
+    "fmt"
+
+    clickhouse "github.com/AfterShip/clickhouse-sql-parser/parser"
+)
+
+func main() {
+    sql := "SELECT id, name FROM users WHERE age > 18"
+    parser := clickhouse.NewParser(sql)
+
+    stmts, err := parser.ParseStmts()
+    if err != nil {
+        panic(err)
+    }
+
+    // Print AST as JSON
+    bytes, _ := json.MarshalIndent(stmts, "", "  ")
+    fmt.Println(string(bytes))
+}
+```
+
+### Extract Table Names from a Query
+
+```go
+sql := `SELECT * FROM db1.users JOIN db2.orders ON users.id = orders.user_id`
+parser := clickhouse.NewParser(sql)
+stmts, _ := parser.ParseStmts()
+
+// Find all table identifiers
+tables := clickhouse.FindAll(stmts[0], func(node clickhouse.Expr) bool {
+    _, ok := node.(*clickhouse.TableIdentifier)
+    return ok
+})
+
+for _, table := range tables {
+    t := table.(*clickhouse.TableIdentifier)
+    fmt.Println("Table:", t.Table.Name)
+}
+```
+
+### Find Functions in SELECT
+
+```go
+sql := `SELECT COUNT(id), MAX(age), AVG(salary) FROM employees GROUP BY department`
+parser := clickhouse.NewParser(sql)
+stmts, _ := parser.ParseStmts()
+
+// Find all function calls
+functions := clickhouse.FindAll(stmts[0], func(node clickhouse.Expr) bool {
+    _, ok := node.(*clickhouse.FunctionExpr)
+    return ok
+})
+
+for _, fn := range functions {
+    f := fn.(*clickhouse.FunctionExpr)
+    fmt.Printf("Function: %s\n", f.Name.String())
+}
+```
+
+### Rewrite Query (Add Conditions)
+
+```go
+sql := `SELECT name, salary FROM employees`
+parser := clickhouse.NewParser(sql)
+stmts, _ := parser.ParseStmts()
+
+stmt := stmts[0].(*clickhouse.SelectQuery)
+
+// Walk the tree and modify nodes
+clickhouse.Walk(stmt, func(node clickhouse.Expr) bool {
+    if table, ok := node.(*clickhouse.TableIdentifier); ok {
+        if table.Table.Name == "employees" {
+            // Found the table, you could modify aliases or other properties
+            fmt.Println("Found table:", table.Table.Name)
+        }
+    }
+    return true // Continue traversal
+})
+
+// Regenerate SQL
+fmt.Println(stmt.String())
+```
+
+### Count Nodes in AST
+
+```go
+sql := `SELECT a, COUNT(b) FROM table WHERE id > 10 ORDER BY a`
+parser := clickhouse.NewParser(sql)
+stmts, _ := parser.ParseStmts()
+
+nodeCount := 0
+clickhouse.Walk(stmts[0], func(node clickhouse.Expr) bool {
+    nodeCount++
+    return true
+})
+
+fmt.Printf("Total nodes in AST: %d\n", nodeCount)
+```
+
+### Extract WHERE Clause Conditions
+
+```go
+sql := `SELECT * FROM users WHERE age > 18 AND status = 'active'`
+parser := clickhouse.NewParser(sql)
+stmts, _ := parser.ParseStmts()
+
+// Find the WHERE clause
+where, found := clickhouse.Find(stmts[0], func(node clickhouse.Expr) bool {
+    _, ok := node.(*clickhouse.WhereClause)
+    return ok
+})
+
+if found {
+    w := where.(*clickhouse.WhereClause)
+    fmt.Println("WHERE condition:", w.Expr.String())
+}
+```
+
+### Parse and Reformat SQL
+
+```go
+sql := `SELECT a,b,c FROM table1 WHERE x=1 AND y=2`
+parser := clickhouse.NewParser(sql)
+stmts, _ := parser.ParseStmts()
+
+// The String() method regenerates formatted SQL
+for _, stmt := range stmts {
+    formatted := stmt.String()
+    fmt.Println(formatted)
+}
+```
+
+## Test Examples
+
+The repository includes comprehensive test cases. Key patterns:
+
+**Basic SELECT Query** (from `testdata/query/select_simple.sql`):
+```sql
+SELECT
+    f0, coalesce(f1, f2) AS f3, row_number() OVER (PARTITION BY f0 ORDER BY f1 ASC) AS rn
+FROM test.events_local
+WHERE (f0 IN ('foo', 'bar', 'test')) AND (f1 = 'testing') AND (f2 NOT LIKE 'testing2')
+GROUP BY f0, f1
+LIMIT 100, 10 BY f0;
+```
+
+**INSERT Statement** (from `testdata/dml/insert_values.sql`):
+```sql
+INSERT INTO helloworld.my_first_table (user_id, message, timestamp, metric) VALUES
+    (101, 'Hello, ClickHouse!', now(), -1.0),
+    (102, 'Insert a lot of rows per batch', yesterday(), 1.41421);
+```
+
+## Testing Strategy
+
+The project uses a **golden file testing** approach:
+
+```bash
+# Run all tests
+make test
+
+# Update golden files after intentional AST changes
+make update_test
+
+# Run tests against real ClickHouse queries
+make test -compatible
+
+# Run benchmarks
+go test -bench=. -benchmem ./parser
+```
+
+### Test Organization
+
+- `testdata/basic/` - Simple queries and operations
+- `testdata/ddl/` - CREATE, ALTER, DROP statements
+- `testdata/dml/` - INSERT, UPDATE operations
+- `testdata/query/` - Complex SELECT queries
+- `testdata/query/compatible/` - Real ClickHouse SQL files
+- `**/output/` - Expected AST outputs (`.golden.json` files)
+- `**/format/` - Expected formatted SQL outputs
+
+## Supported SQL Features
+
+### Query Statements
+- SELECT with all clauses (WHERE, GROUP BY, HAVING, ORDER BY, LIMIT)
+- DISTINCT / DISTINCT ON
+- UNION / UNION DISTINCT / UNION ALL
+- WITH (CTEs/subqueries)
+- Window functions (OVER clauses)
+- ARRAY JOIN
+- Joins (INNER, LEFT, RIGHT, FULL, CROSS)
+
+### DDL Statements
+- CREATE TABLE with various engines
+- CREATE VIEW / CREATE MATERIALIZED VIEW
+- ALTER TABLE (MODIFY, ADD, DROP columns)
+- ALTER TABLE MODIFY QUERY (for materialized views)
+- DROP TABLE / DROP DATABASE
+- SHOW statements
+
+### DML Statements
+- INSERT INTO ... VALUES
+- INSERT INTO ... SELECT
+- SET operations
+
+### Expressions
+- Binary operations (+, -, *, /, %)
+- Comparison operators (=, !=, <, >, <=, >=)
+- Logical operators (AND, OR, NOT)
+- IN / NOT IN
+- LIKE / NOT LIKE
+- Function calls
+- Subqueries
+- Type casting (CAST)
+- CASE expressions
+
 ## Contact us
 
 Feel free to open an issue or discussion if you have any issues or questions.
